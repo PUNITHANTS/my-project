@@ -374,3 +374,35 @@ class UnavailableNamedItemTests(SimpleTestCase):
             )
         self.assertEqual(result["action"], "REPAIR")
         self.assertEqual(result["validation"]["violations"][0]["code"], "unavailable_item")
+
+
+@override_settings(AI_SAMPLE_AGREEMENT_K=0, AI_MAX_QUESTIONS=5, AI_NEAR_MATCH_THRESHOLD=0.65,
+                   AI_CONFIDENCE_THRESHOLD=0.85,
+                   AI_DELIVERY_LOCATIONS=["Blanton Hall", "Student Center", "University Hall"])
+class C4TappedAnswerTests(SimpleTestCase):
+    """Kiosk emulator run with C4, 2026-11-20: a tapped answer was followed by
+    "Could you clarify your order?" because the first message's 0.8 confidence stayed."""
+
+    def test_tapped_restaurant_confirms_under_c4(self):
+        from .services import apply_selected_option
+
+        session = uuid.uuid4()
+        low = _draft([("1", "a chicken burger", 1, [])], location="Blanton Hall")
+        low = low.model_copy(update={"confidence": 0.8})
+        with mock.patch(
+            "apps.conversational_ordering.services.interpret_turn",
+            return_value=(low, dict(USAGE)),
+        ):
+            result, state = parse_customer_turn(
+                session, 0, "I need a chicken burger at Blanton Hall", initial_session(0),
+                configuration="C4", catalog_override=EMULATOR_CATALOG,
+            )
+        street_shack = next(o for o in result["options"] if o.get("menuItemId") == "2")
+        with mock.patch("apps.conversational_ordering.services.interpret_turn") as interpret:
+            result, state = apply_selected_option(
+                session, 0, street_shack, state, configuration="C4",
+                catalog_override=EMULATOR_CATALOG,
+            )
+        interpret.assert_not_called()
+        self.assertEqual(result["action"], "CONFIRM")
+        self.assertEqual([line["menuItemId"] for line in result["cart"]["items"]], ["2"])

@@ -717,6 +717,11 @@ def _apply_customization(line, menu_item, value):
 def _finish_direct_turn(session_id, user_id, draft, state, catalog, configuration, user_text):
     # The model's own question was about the previous draft; code has changed it.
     draft["clarification_needed"] = None
+    # The model's confidence was its guess at the earlier message, often low just
+    # because of what was then asked. The customer has now tapped or edited the
+    # answer themself and no model ran, so that guess no longer applies; otherwise
+    # C4 would keep asking after every answer. The validator still checks the cart.
+    draft["confidence"] = 1.0
     return _decide(
         session_id,
         user_id,
