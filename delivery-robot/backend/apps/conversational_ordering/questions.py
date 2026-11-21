@@ -8,6 +8,7 @@ kiosk shows is always a value the backend will accept. Slots:
 - ``quantity:<line>`` set a line's quantity                -> ``value``
 - ``location``        pick the delivery location           -> ``value``
 - ``vendor``          keep only one vendor's lines         -> ``value``
+- ``remove:<line>``   drop a line the menu cannot fill     -> ``value`` "remove"
 """
 
 from django.conf import settings
@@ -38,6 +39,18 @@ def _customization_options(line, choices):
     ]
 
 
+def offers_removal(violation):
+    """Whether a missing or unavailable item gets a "Remove it" answer.
+
+    Not when the customer named a real item that just needs choosing ("chicken
+    burger" sold at two places): every alternative then fully matches their words.
+    """
+    if violation["code"] == "unavailable_item":
+        return True
+    alternatives = violation.get("alternatives") or []
+    return not any(candidate.get("score") == 1.0 for candidate in alternatives)
+
+
 def _vendor_options(parsed, catalog):
     by_id = {item["id"]: item for item in catalog}
     vendors = {}
@@ -58,7 +71,7 @@ def repair_options(validation, parsed, catalog):
     violation = validation["violations"][0]
     code = violation["code"]
     line = violation.get("line")
-    if code == "missing_location":
+    if code in ("missing_location", "unknown_location"):
         return [
             {"slot": "location", "label": location, "value": location}
             for location in settings.AI_DELIVERY_LOCATIONS[:MAX_OPTIONS]
@@ -66,7 +79,14 @@ def repair_options(validation, parsed, catalog):
     if code == "multiple_vendors":
         return _vendor_options(parsed, catalog)
     if code in ("unknown_item", "unavailable_item"):
-        return _item_options(line, violation.get("alternatives") or [])
+        alternatives = violation.get("alternatives") or []
+        if not offers_removal(violation):
+            return _item_options(line, alternatives)
+        # "Remove it" keeps the customer from being stuck on an item the menu
+        # does not have, whether or not there is anything similar to offer.
+        return _item_options(line, alternatives)[: MAX_OPTIONS - 1] + [
+            {"slot": f"remove:{line}", "label": "Remove it", "value": "remove"}
+        ]
     if code == "invalid_customization":
         return _customization_options(line, violation.get("alternatives") or []) + [
             {

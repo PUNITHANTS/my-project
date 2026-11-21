@@ -62,7 +62,7 @@ import java.util.Locale
 
 private val STARTER_REQUESTS = listOf(
     "One soda delivered to the Student Center",
-    "I want a veggie wrap at University Hall"
+    "I want a chicken wrap at University Hall"
 )
 
 /**

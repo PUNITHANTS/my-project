@@ -250,6 +250,112 @@ class SameNameWhateverTheModelSaysTests(SimpleTestCase):
         self.assertEqual(result["action"], "CONFIRM")
 
 
+EMULATOR_CATALOG = SAME_NAME_CATALOG + [
+    {**_item("4", "Soda", 1), "vendor": "Hawk Grill"},
+    {**_item("5", "Chicken Wrap", 2), "vendor": "Street Shack"},
+]
+
+
+@override_settings(AI_SAMPLE_AGREEMENT_K=0, AI_MAX_QUESTIONS=5, AI_NEAR_MATCH_THRESHOLD=0.65,
+                   AI_DELIVERY_LOCATIONS=["Blanton Hall", "Student Center", "University Hall"])
+class EmulatorRunTests(SimpleTestCase):
+    """Problems seen on the kiosk emulator run of 2026-11-20."""
+
+    def _turn(self, lines, text, location=None, state=None, session=None):
+        state = state or initial_session(0)
+        with mock.patch(
+            "apps.conversational_ordering.services.interpret_turn",
+            return_value=(_draft(lines, location=location), dict(USAGE)),
+        ):
+            return parse_customer_turn(
+                session or uuid.uuid4(), 0, text, state, configuration="C3",
+                catalog_override=EMULATOR_CATALOG,
+            )
+
+    def test_named_restaurant_beats_the_cart_restaurant_and_is_not_asked_again(self):
+        from .services import apply_selected_option
+
+        session = uuid.uuid4()
+        # The model put the burgers at Hawk Grill, where the soda is.
+        result, state = self._turn(
+            [("1", "two chicken burgers", 2, []), ("4", "a soda", 1, [])],
+            "Two chicken burgers from Street Shack and a soda to Blanton Hall",
+            location="Blanton Hall", session=session,
+        )
+        burger = next(line for line in result["cart"]["items"] if line["quantity"] == 2)
+        self.assertEqual(burger["menuItemId"], "2")
+        self.assertEqual(result["validation"]["violations"][0]["code"], "multiple_vendors")
+        self.assertEqual(
+            result["message"],
+            "Your order has items from Street Shack and Hawk Grill, but one order can only come "
+            "from one restaurant. Which restaurant's items should I keep?",
+        )
+        with mock.patch("apps.conversational_ordering.services.interpret_turn") as interpret:
+            result, state = apply_selected_option(
+                session, 0, {"slot": "vendor", "value": "2"}, state,
+                catalog_override=EMULATOR_CATALOG,
+            )
+        interpret.assert_not_called()
+        self.assertEqual(result["action"], "CONFIRM")
+        self.assertEqual([line["menuItemId"] for line in result["cart"]["items"]], ["2"])
+
+    def test_vendor_choice_settles_a_same_name_line_the_model_changed(self):
+        from .services import apply_selected_option
+
+        session = uuid.uuid4()
+        # A later turn where the model moved the burgers to Street Shack without
+        # the customer saying the name: still mixed with the soda.
+        result, state = self._turn(
+            [("2", "two chicken burgers", 2, []), ("4", "a soda", 1, [])],
+            "Remove the veggie wrap", location="Blanton Hall", session=session,
+        )
+        self.assertEqual(result["validation"]["violations"][0]["code"], "multiple_vendors")
+        result, state = apply_selected_option(
+            session, 0, {"slot": "vendor", "value": "2"}, state, catalog_override=EMULATOR_CATALOG,
+        )
+        self.assertEqual(result["action"], "CONFIRM")
+        self.assertNotIn("Which restaurant", result["message"])
+
+    def test_unknown_item_offers_related_items_and_remove(self):
+        from .services import apply_selected_option
+
+        session = uuid.uuid4()
+        result, state = self._turn(
+            [(None, "a veggie wrap", 1, []), ("2", "a chicken burger from Street Shack", 1, [])],
+            "A veggie wrap and a chicken burger from Street Shack to University Hall",
+            location="University Hall", session=session,
+        )
+        self.assertEqual(result["action"], "REPAIR")
+        self.assertEqual(
+            [option["label"] for option in result["options"]], ["Chicken Wrap", "Remove it"],
+        )
+        self.assertIn("Or I can remove it", result["message"])
+        result, state = apply_selected_option(
+            session, 0, {"slot": "remove:0", "value": "remove"}, state,
+            catalog_override=EMULATOR_CATALOG,
+        )
+        self.assertEqual(result["action"], "CONFIRM")
+        self.assertEqual([line["menuItemId"] for line in result["cart"]["items"]], ["2"])
+
+    def test_unknown_item_with_nothing_similar_can_still_be_removed(self):
+        result, _ = self._turn([(None, "a lobster", 1, [])], "A lobster to University Hall",
+                               location="University Hall")
+        self.assertEqual([option["label"] for option in result["options"]], ["Remove it"])
+        self.assertIn("or remove it", result["message"])
+
+    def test_misspelled_location_is_corrected(self):
+        result, _ = self._turn([("3", "fries", 1, [])], "Fries to blanton hal", location="blanton hal")
+        self.assertEqual(result["action"], "CONFIRM")
+        self.assertEqual(result["cart"]["deliveryLocation"], "Blanton Hall")
+
+    def test_unknown_location_is_asked_about(self):
+        result, _ = self._turn([("3", "fries", 1, [])], "Fries to the moon", location="The Moon")
+        self.assertEqual(result["action"], "REPAIR")
+        self.assertEqual(result["message"], "I can't deliver to 'The Moon'. Where should I deliver the order?")
+        self.assertEqual(result["options"][0]["slot"], "location")
+        self.assertIsNone(result["confirmation_token"])
+
+
 @override_settings(AI_SAMPLE_AGREEMENT_K=0, AI_MAX_QUESTIONS=5, AI_NEAR_MATCH_THRESHOLD=0.65,
                    AI_DELIVERY_LOCATIONS=["Blanton Hall"])
 class UnavailableNamedItemTests(SimpleTestCase):

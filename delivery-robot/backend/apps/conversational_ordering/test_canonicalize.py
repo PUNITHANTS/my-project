@@ -108,7 +108,8 @@ class CanonicalizeTests(SimpleTestCase):
         self.assertEqual(_lines(parsed), [("101", 1, ["No mayo"])])
 
 
-@override_settings(AI_SAMPLE_AGREEMENT_K=0, AI_MAX_QUESTIONS=5, AI_NEAR_MATCH_THRESHOLD=0.65)
+@override_settings(AI_SAMPLE_AGREEMENT_K=0, AI_MAX_QUESTIONS=5, AI_NEAR_MATCH_THRESHOLD=0.65,
+                   AI_DELIVERY_LOCATIONS=["Library", "Calcia Hall", "College Hall"])
 class CorrectionReplacementTests(SimpleTestCase):
     def test_change_that_to_replaces_the_only_line(self):
         state = initial_session(0)

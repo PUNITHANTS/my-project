@@ -8,6 +8,7 @@ from .groq_client import AIProviderError, interpret_turn
 from .menu_validation import (
     candidate_label,
     display_mention,
+    known_location,
     load_menu_catalog,
     names_item,
     normalize_text,
@@ -17,6 +18,7 @@ from .policies import choose_clarification_policy
 from .questions import (
     REMOVE_CUSTOMIZATION,
     clarification_options,
+    offers_removal,
     question_line,
     repair_options,
 )
@@ -242,10 +244,21 @@ def _repair_question(validation):
     violation = validation["violations"][0]
     if violation["code"] == "missing_location":
         return "Where should I deliver the order?"
+    if violation["code"] == "unknown_location":
+        return f"{violation['message']} Where should I deliver the order?"
     if violation["code"] == "empty_order":
         return "What would you like to order?"
     if violation["code"] == "multiple_vendors":
-        return "Items must come from one vendor. Which vendor's items should I keep?"
+        vendors = violation.get("vendors") or []
+        if len(vendors) >= 2:
+            listed = f"{', '.join(vendors[:-1])} and {vendors[-1]}"
+            return (
+                f"Your order has items from {listed}, but one order can only come from "
+                "one restaurant. Which restaurant's items should I keep?"
+            )
+        return "One order can only come from one restaurant. Which restaurant's items should I keep?"
+    if violation["code"] == "unknown_item" and not violation.get("alternatives"):
+        return f"{violation['message']} Please tell me something else from the menu, or remove it."
     if violation["code"] == "invalid_customization":
         alternatives = violation.get("alternatives") or []
         return f"Which available customization would you like: {', '.join(alternatives[:8])}?"
@@ -270,9 +283,10 @@ def _which_item_question(violation, candidates, mention=None):
         )
     labels = ", ".join(candidate_label(c, candidates) for c in candidates)
     if violation["code"] == "unknown_item":
-        return f"{violation['message']} Did you mean: {labels}?"
+        tail = " Or I can remove it." if offers_removal(violation) else ""
+        return f"{violation['message']} Did you mean: {labels}?{tail}"
     if violation["code"] == "unavailable_item":
-        return f"{violation['message']} Would you like one of these instead: {labels}?"
+        return f"{violation['message']} Would you like one of these instead: {labels}? Or I can remove it."
     return f"Which did you mean by '{display_mention(mention)}': {labels}?"
 
 
@@ -403,11 +417,18 @@ def _decide(
     every draft the kiosk sees has passed the same checks.
     """
     configuration = (configuration or settings.AI_DEFAULT_POLICY).upper()
+    locations = settings.AI_DELIVERY_LOCATIONS
+    # "blanton hal" is Blanton Hall: use the list's spelling so the order and
+    # the vendor console show a real place. A place not on the list is asked about.
+    snapped = known_location(parsed.delivery_location, locations)
+    if snapped and snapped != parsed.delivery_location:
+        parsed = parsed.model_copy(update={"delivery_location": snapped})
     safety_validation = validate_draft(
         parsed,
         catalog,
         settings.AI_NEAR_MATCH_THRESHOLD,
         state.get("resolved_item_ids", ()),
+        locations,
     )
     validation = safety_validation
     if configuration == "C1":
@@ -549,8 +570,22 @@ def _settle_named_items(parsed, transcript, catalog):
             if group and str(line.get("menu_item_id")) == group[0]["id"]:
                 settled.add(group[0]["id"])
             continue
+        # The customer named the restaurant ("two chicken burgers from Street
+        # Shack"): that settles it, even if the rest of the cart is elsewhere.
+        # The validator then asks which restaurant's items to keep.
+        at_named_vendor = [
+            item for item in group
+            if item.get("vendor") and normalize_text(item["vendor"]) in normalize_text(transcript)
+        ]
         at_cart_vendor = [item for item in group if item["vendor_id"] in cart_vendors]
-        if len(cart_vendors) == 1 and len(at_cart_vendor) == 1:
+        if len(at_named_vendor) == 1:
+            chosen = at_named_vendor[0]
+            if str(line.get("menu_item_id")) != chosen["id"]:
+                notes.append({"line": index, "action": "same_name_named_vendor",
+                              "from": line.get("menu_item_id"), "to": chosen["id"]})
+                line["menu_item_id"] = chosen["id"]
+            settled.add(chosen["id"])
+        elif len(cart_vendors) == 1 and len(at_cart_vendor) == 1:
             chosen = at_cart_vendor[0]
             if str(line.get("menu_item_id")) != chosen["id"]:
                 notes.append({"line": index, "action": "same_name_at_cart_vendor",
@@ -730,6 +765,13 @@ def apply_selected_option(
             if str(by_id.get(str(line["menu_item_id"]), {}).get("vendor_id"))
             == offered["value"]
         ]
+        # Choosing the restaurant also answers "which restaurant's chicken
+        # burger?" for the lines kept, so that is not asked next.
+        resolved = set(state.get("resolved_item_ids", []))
+        resolved.update(str(line["menu_item_id"]) for line in draft["items"])
+        state["resolved_item_ids"] = sorted(resolved)
+    elif kind == "remove":
+        draft["items"].remove(_line(draft, _slot_line(slot)))
     elif kind == "item":
         line = _line(draft, _slot_line(slot))
         menu_item = by_id.get(offered["menuItemId"])

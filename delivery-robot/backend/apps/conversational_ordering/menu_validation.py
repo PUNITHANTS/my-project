@@ -1,5 +1,5 @@
 import re
-from difflib import SequenceMatcher
+from difflib import SequenceMatcher, get_close_matches
 
 from django.utils import timezone
 
@@ -169,11 +169,44 @@ def _candidate_items(mention, catalog, threshold):
     ]
 
 
-def validate_draft(parsed, catalog, near_match_threshold, resolved_item_ids=()):
+def _related_items(mention, catalog):
+    """Available items sharing a content word with ``mention`` ("veggie wrap" -> Chicken Wrap).
+
+    Used only as suggestions when nothing on the menu is close enough to count as
+    a near match, so the customer is never left without a way forward.
+    """
+    words = match_tokens(mention)
+    related = [
+        (item, len(words & match_tokens(item["name"])))
+        for item in catalog
+        if item["available"]
+    ]
+    related = [pair for pair in related if pair[1] > 0]
+    related.sort(key=lambda pair: pair[1], reverse=True)
+    return [_candidate(item, 0.0) for item, _ in related]
+
+
+def known_location(value, locations):
+    """The delivery location in ``locations`` that ``value`` names, or None.
+
+    Accepts a different case and small typos ("blanton hal" -> "Blanton Hall").
+    """
+    text = normalize_text(value)
+    if not text:
+        return None
+    by_text = {normalize_text(location): location for location in locations}
+    if text in by_text:
+        return by_text[text]
+    close = get_close_matches(text, list(by_text), n=1, cutoff=0.85)
+    return by_text[close[0]] if close else None
+
+
+def validate_draft(parsed, catalog, near_match_threshold, resolved_item_ids=(), locations=()):
     """Check a draft against the menu.
 
     ``resolved_item_ids`` are menu items the customer picked by tapping an option;
     a line holding one of them is no longer treated as an ambiguous mention.
+    ``locations``, when given, are the only places the order can be delivered to.
     Every per-line entry carries ``line``, the line's position in the draft.
     """
     resolved = {str(value) for value in resolved_item_ids}
@@ -182,6 +215,7 @@ def validate_draft(parsed, catalog, near_match_threshold, resolved_item_ids=()):
     missing_details = []
     near_matches = []
     vendor_ids = set()
+    vendor_names = {}
 
     if not parsed.items:
         violations.append({"code": "empty_order", "message": "Add at least one menu item."})
@@ -218,12 +252,13 @@ def validate_draft(parsed, catalog, near_match_threshold, resolved_item_ids=()):
                     "line": index,
                     "item_id": line.menu_item_id,
                     "message": f"I couldn't find '{display_mention(line.mention)}' on the menu.",
-                    "alternatives": candidates[:5],
+                    "alternatives": (candidates or _related_items(line.mention, catalog))[:5],
                 }
             )
             continue
 
         vendor_ids.add(menu_item["vendor_id"])
+        vendor_names.setdefault(menu_item["vendor_id"], menu_item.get("vendor"))
         if not menu_item["available"]:
             alternatives = [item for item in catalog if item["available"]]
             violations.append(
@@ -298,12 +333,25 @@ def validate_draft(parsed, catalog, near_match_threshold, resolved_item_ids=()):
 
     if len(vendor_ids) > 1:
         violations.append(
-            {"code": "multiple_vendors", "message": "An order must contain items from one vendor."}
+            {
+                "code": "multiple_vendors",
+                "message": "An order must contain items from one vendor.",
+                "vendors": [name for name in vendor_names.values() if name],
+            }
         )
     # Asked last: settle what the customer wants before where it goes.
-    if not (parsed.delivery_location or "").strip():
+    location = (parsed.delivery_location or "").strip()
+    if not location:
         violations.append(
             {"code": "missing_location", "message": "A delivery location is required."}
+        )
+    elif locations and known_location(location, locations) is None:
+        violations.append(
+            {
+                "code": "unknown_location",
+                "location": location,
+                "message": f"I can't deliver to '{location}'.",
+            }
         )
     return {
         "valid": not violations,

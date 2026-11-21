@@ -75,7 +75,8 @@ def _draft(lines, location="Library", clarification=None):
 USAGE = {"prompt_tokens": 1, "completion_tokens": 1}
 
 
-@override_settings(AI_SAMPLE_AGREEMENT_K=0, AI_MAX_QUESTIONS=5, AI_NEAR_MATCH_THRESHOLD=0.65)
+@override_settings(AI_SAMPLE_AGREEMENT_K=0, AI_MAX_QUESTIONS=5, AI_NEAR_MATCH_THRESHOLD=0.65,
+                   AI_DELIVERY_LOCATIONS=["Library", "Calcia Hall", "College Hall"])
 class ConversationFixTests(SimpleTestCase):
     def _turns(self, drafts, utterances, policy="C3"):
         state = initial_session(0)
@@ -184,7 +185,8 @@ class CompactPromptTests(SimpleTestCase):
         self.assertLess(len(json.dumps(lines)), full / 2)
 
 
-@override_settings(AI_SAMPLE_AGREEMENT_K=0, AI_MAX_QUESTIONS=5, AI_NEAR_MATCH_THRESHOLD=0.65)
+@override_settings(AI_SAMPLE_AGREEMENT_K=0, AI_MAX_QUESTIONS=5, AI_NEAR_MATCH_THRESHOLD=0.65,
+                   AI_DELIVERY_LOCATIONS=["Library", "Calcia Hall", "College Hall"])
 class ExperimentRunnerTests(SimpleTestCase):
     def test_correction_is_delivered_after_confirmation_and_scored(self):
         dialogue = {
