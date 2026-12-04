@@ -406,3 +406,120 @@ class C4TappedAnswerTests(SimpleTestCase):
         interpret.assert_not_called()
         self.assertEqual(result["action"], "CONFIRM")
         self.assertEqual([line["menuItemId"] for line in result["cart"]["items"]], ["2"])
+
+
+FRIES_CATALOG = SAME_NAME_CATALOG[:2] + [
+    {**_item("6", "Loaded Fries", 2), "vendor": "Street Shack"},
+]
+
+
+@override_settings(AI_SAMPLE_AGREEMENT_K=0, AI_MAX_QUESTIONS=5, AI_NEAR_MATCH_THRESHOLD=0.65,
+                   AI_DELIVERY_LOCATIONS=["Blanton Hall", "Student Center"])
+class RemoveByShortNameTests(SimpleTestCase):
+    """Kiosk emulator run of 2026-12-04: "remove the fries" kept Loaded Fries and
+    swapped the Street Shack chicken burger for the other restaurant's."""
+
+    def _turn(self, lines, text, state, session):
+        with mock.patch(
+            "apps.conversational_ordering.services.interpret_turn",
+            return_value=(_draft(lines, location="Student Center"), dict(USAGE)),
+        ):
+            return parse_customer_turn(
+                session, 0, text, state, configuration="C4", catalog_override=FRIES_CATALOG,
+            )
+
+    def _cart_with_burger_and_fries(self):
+        session = uuid.uuid4()
+        result, state = self._turn(
+            [("2", "chicken burger", 1, []), ("6", "loaded fries", 1, [])],
+            "chicken burger and loaded fries to the student center", initial_session(0), session,
+        )
+        self.assertEqual(result["action"], "CONFIRM")
+        return session, state
+
+    def test_short_name_removal_is_kept(self):
+        session, state = self._cart_with_burger_and_fries()
+        result, _ = self._turn([("2", "Chicken Burger", 1, [])], "remove the fries", state, session)
+        self.assertEqual([line["menuItemId"] for line in result["cart"]["items"]], ["2"])
+        self.assertEqual(result["action"], "CONFIRM")
+
+    def test_untouched_line_is_not_swapped_for_its_twin(self):
+        session, state = self._cart_with_burger_and_fries()
+        result, _ = self._turn([("1", "chicken burger", 1, [])], "remove the fries", state, session)
+        self.assertEqual([line["menuItemId"] for line in result["cart"]["items"]], ["2"])
+        self.assertEqual(result["action"], "CONFIRM")
+
+    def test_naming_the_other_restaurant_still_switches(self):
+        session, state = self._cart_with_burger_and_fries()
+        result, _ = self._turn(
+            [("1", "chicken burger", 1, [])], "remove the fries and make it the hawk grill burger",
+            state, session,
+        )
+        self.assertEqual([line["menuItemId"] for line in result["cart"]["items"]], ["1"])
+
+
+BEEF_CATALOG = [
+    {**_item("3", "Beef burger", 1), "vendor": "Smash Burgers"},
+    {**_item("4", "Soda", 1), "vendor": "Smash Burgers"},
+]
+
+
+@override_settings(AI_SAMPLE_AGREEMENT_K=0, AI_MAX_QUESTIONS=5, AI_NEAR_MATCH_THRESHOLD=0.65,
+                   AI_DELIVERY_LOCATIONS=["Blanton Hall", "Student Center"])
+class ChangeByShortNameTests(SimpleTestCase):
+    """Kiosk emulator run of 2026-12-04: "make it 3 burgers" kept 2 x Beef burger."""
+
+    def _turn(self, lines, text, state, session):
+        with mock.patch(
+            "apps.conversational_ordering.services.interpret_turn",
+            return_value=(_draft(lines, location="Blanton Hall"), dict(USAGE)),
+        ):
+            return parse_customer_turn(
+                session, 0, text, state, configuration="C4", catalog_override=BEEF_CATALOG,
+            )
+
+    def test_short_name_quantity_change_is_kept(self):
+        session = uuid.uuid4()
+        _, state = self._turn(
+            [("3", "beef burger", 2, []), ("4", "soda", 1, [])],
+            "2 beef burgers and a soda to blanton hall", initial_session(0), session,
+        )
+        result, _ = self._turn(
+            [("3", "beef burger", 3, []), ("4", "soda", 1, [])],
+            "actually make it 3 burgers", state, session,
+        )
+        quantities = {line["menuItemId"]: line["quantity"] for line in result["cart"]["items"]}
+        self.assertEqual(quantities, {"3": 3, "4": 1})
+
+    def test_unmentioned_line_is_still_protected(self):
+        session = uuid.uuid4()
+        _, state = self._turn(
+            [("3", "beef burger", 2, []), ("4", "soda", 1, [])],
+            "2 beef burgers and a soda to blanton hall", initial_session(0), session,
+        )
+        # The model changed the soda although the customer only spoke of burgers.
+        result, _ = self._turn(
+            [("3", "beef burger", 3, []), ("4", "soda", 4, [])],
+            "make it 3 burgers", state, session,
+        )
+        quantities = {line["menuItemId"]: line["quantity"] for line in result["cart"]["items"]}
+        self.assertEqual(quantities, {"3": 3, "4": 1})
+
+    def test_cancel_everything_empties_the_cart(self):
+        session = uuid.uuid4()
+        _, state = self._turn(
+            [("3", "beef burger", 2, []), ("4", "soda", 1, [])],
+            "2 beef burgers and a soda to blanton hall", initial_session(0), session,
+        )
+        result, _ = self._turn([], "never mind cancel everything", state, session)
+        self.assertEqual(result["cart"]["items"], [])
+        self.assertEqual(result["message"], "What would you like to order?")
+
+    def test_model_emptying_the_cart_alone_is_not_trusted(self):
+        session = uuid.uuid4()
+        _, state = self._turn(
+            [("3", "beef burger", 2, []), ("4", "soda", 1, [])],
+            "2 beef burgers and a soda to blanton hall", initial_session(0), session,
+        )
+        result, _ = self._turn([], "deliver it to the student center", state, session)
+        self.assertEqual(len(result["cart"]["items"]), 2)

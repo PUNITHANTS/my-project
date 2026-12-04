@@ -10,6 +10,7 @@ from .menu_validation import (
     display_mention,
     known_location,
     load_menu_catalog,
+    match_tokens,
     names_item,
     normalize_text,
     validate_draft,
@@ -125,6 +126,38 @@ def _removal_named(text, name):
     )
 
 
+def _line_words(line, catalog_by_id):
+    menu_item = catalog_by_id.get(str(line.get("menu_item_id")))
+    return match_tokens(" ".join([line.get("mention") or "", menu_item["name"] if menu_item else ""]))
+
+
+def _partly_named(transcript, old_item, old_items, catalog_by_id):
+    """The turn uses a word of this line that no other cart line shares.
+
+    "Remove the fries" points at Loaded Fries even without its full name.
+    """
+    others = set()
+    for line in old_items:
+        if line is not old_item:
+            others |= _line_words(line, catalog_by_id)
+    return bool((_line_words(old_item, catalog_by_id) - others) & match_tokens(transcript))
+
+
+def _says_nothing_about(transcript, old_item, new_item, catalog_by_id):
+    """The turn mentions neither line, nor the new line's restaurant.
+
+    Used to spot the model swapping a settled item for its same-name twin at
+    another restaurant on a turn about something else ("remove the fries").
+    """
+    new_menu_item = catalog_by_id.get(str(new_item.get("menu_item_id"))) or {}
+    words = (
+        _line_words(old_item, catalog_by_id)
+        | _line_words(new_item, catalog_by_id)
+        | match_tokens(new_menu_item.get("vendor") or "")
+    )
+    return not (words & match_tokens(transcript))
+
+
 def _resolves(old_item, new_item, catalog_by_id):
     """``new_item`` is a specific item for the vague ``old_item`` ("burger" -> veggie burger)."""
     if old_item.get("menu_item_id") is None:
@@ -163,6 +196,15 @@ def _preserve_untouched(previous, parsed, transcript, catalog, asked_line=None):
         re.search(rf"\b({REMOVAL_VERB[1:-1]}|dropped|without|no longer)\b", normalized_transcript)
         or re.search(r"\btake\s+(\w+\s+){0,4}(out|off)\b", normalized_transcript)
     )
+    # "Never mind, cancel everything" and the model emptied the cart: keep it empty.
+    if not new_data["items"] and (
+        re.search(r"\bstart (over|again)\b", normalized_transcript)
+        or (
+            removal
+            and re.search(r"\b(everything|all of it|whole order|entire order|the order|my order)\b", normalized_transcript)
+        )
+    ):
+        return parsed, [{"action": "cleared_order"}]
     # "Change that to three spicy burgers": the old line is swapped, not kept.
     replace_cue = bool(re.search(r"\b(change|switch|swap|replace|instead)\b", normalized_transcript))
     preservation_notes = []
@@ -178,6 +220,8 @@ def _preserve_untouched(previous, parsed, transcript, catalog, asked_line=None):
         explicitly_touched = bool(
             (menu_item and _explicitly_mentions(transcript, menu_item))
             or _is_asked_line(old_item, asked_line)
+            # "Make it 3 burgers" with one burger line in the cart.
+            or _partly_named(transcript, old_item, old_items, catalog_by_id)
         )
         can_apply_reference = generic_reference and len(old_items) == 1
         current = new_by_id.get(item_id)
@@ -200,6 +244,16 @@ def _preserve_untouched(previous, parsed, transcript, catalog, asked_line=None):
                 (line for line in new_lines if not named_now and _resolves(old_item, line, catalog_by_id)),
                 None,
             )
+            if resolved_by is not None and _says_nothing_about(
+                transcript, old_item, resolved_by, catalog_by_id
+            ):
+                # The model swapped the line on a turn that never touched it.
+                new_data["items"] = [
+                    old_item if row is resolved_by else row for row in new_data["items"]
+                ]
+                new_lines = [line for line in new_lines if line is not resolved_by]
+                preservation_notes.append({"menu_item_id": item_id, "action": "restored_swapped_line"})
+                continue
             if resolved_by is not None:
                 # "A burger" answered with "a veggie burger": the vague line is
                 # replaced. "Two wraps ... the veggie one" keeps the two.
